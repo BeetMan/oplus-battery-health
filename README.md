@@ -1,53 +1,100 @@
-# OPlus Battery Health (OPPO / OnePlus / Realme 电池健康检测工具)
+# OPlus Battery Health（OPPO / OnePlus / Realme 电池健康检测工具）
 
-一个轻量级、**免 Root** 的 macOS 桌面工具与命令行脚本，用于通过 **有线 USB / 无线 ADB** 读取 OPPO、一加（OnePlus）、真我（Realme）设备的真实电池容量（FCC）、循环次数（Cycle Count）及多口径健康度（SOH）。
+一个轻量级、**免 Root** 的 Windows / macOS 桌面工具与命令行脚本，通过 **有线 USB / 无线 ADB** 读取 OPPO、一加、真我设备的满充容量（FCC）、循环次数（Cycle Count）及多口径健康度（SOH）。
 
-> **为什么需要这个工具？**
-> 在较新的 ColorOS / OxygenOS 上，SELinux 会屏蔽普通 shell 读取 `/sys/class/power_supply/battery/` 与 `/sys/class/oplus_chg/battery/`；同时部分硅碳负极或双电芯机型在系统设置、驱动 SOH 与实际可用容量之间存在差异。本工具通过解析系统服务暴露的遥测日志与调试接口，在**免 Root** 状态下即可对比多项核心指标。
+> 在较新的 ColorOS / OxygenOS 上，SELinux 可能屏蔽普通 shell 直接读取电池节点。本工具会解析系统服务暴露的遥测日志与调试接口；已 Root 的设备还会自动补充读取底层 sysfs 节点。
 
 ## 核心功能
 
-- **有线 & 无线 ADB 全支持**：自动识别 USB 与无线 TLS ADB 设备，内置「无线配对 / 连接」弹窗（支持 `adb mdns services` 自动发现端口并完成 `adb pair` + `adb connect`）。
-- **多口径电池容量与健康度对比**：
-  - 出厂设计容量（`dumpsys batterystats`）
-  - `ChargerInfo` 满充容量（`batteryFcc`）及折算健康度
-  - `GaugeInfo`（`ostats_tpd`）电量计底层 `batt_fcc`、`batt_soh`、**循环次数 `batt_cc`** 及底层真实 `soc`
-  - `charge_time` 服务中的 `fcc`、`fcc_ratio` 与隐藏预留 `reserve_soc`
-  - 系统设置健康度基线（`settings get global battery_tip_health_baseline_soh`）
-  - 若设备已 Root，自动补充读取 `/sys/class/oplus_chg/battery/` 下的 `batt_qmax`、`vbat_uv`、`battery_sn`、`battery_manu_date` 等节点。
-- **会话内缓存**：捕获过一次 `GaugeInfo`（循环次数与驱动 `batt_soh`）后会在本次运行期间保留，不会因 `logcat` 环形缓冲滚动而丢失。
-- **零第三方依赖**：纯 Python 标准库实现（`tkinter` + `adb`），并可一键打包为原生 macOS `.app` 应用。
+- 有线 USB 与无线 ADB，支持无线配对、连接及 mDNS 自动发现。
+- 对比设计容量、ChargerInfo FCC、GaugeInfo FCC、charge_time FCC、系统健康度基线与驱动 SOH。
+- 读取循环次数、真实 SOC、剩余容量、电压、电流、功率和温度。
+- 会话内缓存 GaugeInfo，避免 logcat 环形缓冲滚动后丢失循环次数。
+- Windows 目录版可内置官方 ADB，无需另外安装 Python 或 Platform Tools，也无需在临时目录解压。
+- 支持 Windows Per-Monitor V2 HiDPI，按 100% / 150% / 200% 等显示缩放调整字体与窗口，并在跨显示器时更新。
 
-## 环境要求
+## Windows 使用
 
-- **macOS**（命令行核心 `battery_core.py` 也可在 Linux / Windows 上运行）
-- **Python 3.9+**（GUI 需要带 `tkinter` 的 Python 环境）
-- **Android `adb`**（例如通过 `brew install android-platform-tools` 安装）
+### 方式一：直接运行独立 EXE
 
-## 快速开始
+1. 获取或自行构建 `dist/OPlusBatteryHealth-Windows.zip`，并完整解压。
+2. 进入解压目录，双击 `OPlusBatteryHealth.exe`；无需安装 Python，默认构建会内置 Windows ADB。请保留同目录下的 `_internal` 文件夹。
+3. 手机开启「开发者选项 → USB 调试」，连接电脑并在手机上允许调试授权。
+4. 点击「扫描设备」，再点击「刷新数据」。
 
-### 1. 直接运行图形界面
+### 方式二：从源码运行
+
+安装 [Python 3.9+](https://www.python.org/downloads/windows/)（安装时保留 Tcl/Tk 和 Python Launcher），然后双击 `启动电池检测.bat`，或执行：
+
+```bat
+py -3 battery_gui.py
+```
+
+源码运行需要 ADB，可通过以下任一方式提供：
+
+- 将完整 Platform Tools 放到项目下的 `platform-tools` 文件夹（需包含 `adb.exe` 与配套 DLL）；
+- 将 `adb.exe` 所在目录加入系统 `PATH`；
+- 设置环境变量 `OPLUS_ADB` 为 `adb.exe` 的完整路径。
+
+官方下载：<https://developer.android.com/tools/releases/platform-tools>
+
+### 构建 Windows EXE
+
+双击 `build_windows.bat`，或执行：
+
+```bat
+py -3 -m pip install -r requirements-build.txt
+py -3 build_windows.py
+```
+
+脚本优先使用本机 ADB；找不到时自动从 Google 官方地址下载并打包。程序位于 `dist/OPlusBatteryHealth/OPlusBatteryHealth.exe`，同时生成便于分发的 `dist/OPlusBatteryHealth-Windows.zip`。目录版启动时不会在 `%TEMP%` 中解压。
+
+可选参数：
+
+```bat
+py -3 build_windows.py --adb-dir "C:\path\to\platform-tools"
+py -3 build_windows.py --no-adb
+```
+
+`--no-adb` 会减小体积，但目标电脑必须自行提供 ADB。
+
+### Windows 命令行报告
+
+```bat
+py -3 battery_core.py
+```
+
+## macOS 使用
+
+直接运行：
+
 ```bash
 python3 battery_gui.py
 ```
-或在 macOS Finder 中双击 [启动电池检测.command](启动电池检测.command)。
 
-### 2. 仅命令行输出报告
+也可以双击 `启动电池检测.command`。仅输出命令行报告：
+
 ```bash
 python3 battery_core.py
 ```
 
-### 3. 打包为 macOS `.app` 应用
+打包 macOS `.app`：
+
 ```bash
 python3 build_app.py
 ```
-运行后会在当前目录生成自包含通用二进制启动器的 `OPlus电池健康.app`（自动携带本机 `adb` 与自绘图标，可直接拖入「应用程序」文件夹）。
 
-## 无线调试使用提示
+## 无线调试提示
 
-1. 在手机打开 **「开发者选项 → 无线调试」**。
-2. 在工具中点击 **「无线配对/连接」**，如果首次配对，在手机点击 **「使用配对码配对设备」** 并保持弹窗打开，将 6 位配对码填入工具即可完成配对并自动连接。
-3. 若提示 `当前 logcat 缓冲区暂无 GaugeInfo 埋点`，在保持连接的状态下插拔一次充电器并等待数秒再点击 **「刷新数据」**，即可捕获循环次数与驱动 `batt_soh`。
+1. 在手机打开「开发者选项 → 无线调试」。
+2. 点击工具中的「无线配对/连接」。首次配对时，在手机点击「使用配对码配对设备」，填入配对地址和 6 位配对码。
+3. 若提示暂无 GaugeInfo，保持连接并插拔一次充电器，等待数秒后刷新。
+
+## 测试
+
+```bash
+python -m unittest discover -v
+```
 
 ## 许可证
 

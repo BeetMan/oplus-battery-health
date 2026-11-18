@@ -12,7 +12,7 @@ try:
     from tkinter import messagebox, scrolledtext, ttk
 except ModuleNotFoundError:
     # Homebrew Python often omits _tkinter; transparently re-exec with a tk-enabled Python if present.
-    if os.environ.get("OPLUS_TK_REEXEC") != "1":
+    if os.name != "nt" and os.environ.get("OPLUS_TK_REEXEC") != "1":
         for py in (
             "/usr/local/bin/python3",
             "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3",
@@ -35,6 +35,62 @@ from battery_core import (
     pair_wireless,
 )
 
+UI_FONT = "Microsoft YaHei UI" if os.name == "nt" else "PingFang SC"
+MONO_FONT = "Consolas" if os.name == "nt" else "Menlo"
+
+
+def _enable_windows_dpi_awareness() -> None:
+    """Use Per-Monitor V2 where available, with older Windows fallbacks."""
+    if os.name != "nt":
+        return
+    import ctypes
+
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except (OSError, AttributeError):
+        pass
+    try:
+        # PROCESS_PER_MONITOR_DPI_AWARE = 2
+        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:
+            return
+    except (OSError, AttributeError):
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except (OSError, AttributeError):
+        pass
+
+
+def _get_window_dpi(window: tk.Tk) -> int:
+    if os.name == "nt":
+        import ctypes
+
+        try:
+            dpi = ctypes.windll.user32.GetDpiForWindow(window.winfo_id())
+            if dpi:
+                return int(dpi)
+        except (OSError, AttributeError):
+            pass
+        try:
+            dpi = ctypes.windll.user32.GetDpiForSystem()
+            if dpi:
+                return int(dpi)
+        except (OSError, AttributeError):
+            pass
+    return 96
+
+
+def _dpi_to_tk_scaling(dpi: int) -> float:
+    """Tk scaling is pixels per point (72 points per inch)."""
+    return dpi / 72.0
+
+
+def _dpi_to_window_scale(dpi: int) -> float:
+    """Pixel dimensions use the traditional Windows 96-DPI baseline."""
+    return dpi / 96.0
+
 
 class WirelessDialog(tk.Toplevel):
     """Modal dialog for pairing and connecting Wireless Debugging (Android 11+)."""
@@ -44,7 +100,8 @@ class WirelessDialog(tk.Toplevel):
         self.parent_app = parent
         self.adb_path = adb_path
         self.title("无线 ADB 配对与连接")
-        self.geometry("480x360")
+        window_scale = parent._window_scale
+        self.geometry(f"{round(480 * window_scale)}x{round(360 * window_scale)}")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
@@ -60,7 +117,7 @@ class WirelessDialog(tk.Toplevel):
         ttk.Label(
             container,
             text="在手机「开发者选项 → 无线调试」中开启开关，若首次配对请点「使用配对码配对设备」。",
-            wraplength=430,
+            wraplength=round(430 * self.parent_app._window_scale),
         ).pack(anchor="w", pady=(0, 8))
 
         scan_row = ttk.Frame(container)
@@ -68,7 +125,10 @@ class WirelessDialog(tk.Toplevel):
         ttk.Label(scan_row, text="局域网自动发现：").pack(side=tk.LEFT)
         ttk.Button(scan_row, text="重新扫描 mDNS", command=self._scan_mdns).pack(side=tk.RIGHT)
 
-        self.mdns_label = ttk.Label(container, text="正在扫描...", foreground="#555555", wraplength=430)
+        self.mdns_label = ttk.Label(
+            container, text="正在扫描...", foreground="#555555",
+            wraplength=round(430 * self.parent_app._window_scale),
+        )
         self.mdns_label.pack(anchor="w", pady=(0, 8))
 
         pair_box = ttk.LabelFrame(container, text="1. 首次配对（已配对过可直接跳过看第 2 步）", padding=10)
@@ -98,7 +158,10 @@ class WirelessDialog(tk.Toplevel):
         ttk.Button(row3, text="连接", command=self._do_connect).pack(side=tk.LEFT, padx=(8, 0))
 
         self.status_var = tk.StringVar(value="")
-        ttk.Label(container, textvariable=self.status_var, foreground="#0a66c2", wraplength=430).pack(
+        ttk.Label(
+            container, textvariable=self.status_var, foreground="#0a66c2",
+            wraplength=round(430 * self.parent_app._window_scale),
+        ).pack(
             anchor="w", **pad
         )
 
@@ -176,10 +239,14 @@ class BatteryMonitorApp(tk.Tk):
     """Main desktop GUI window."""
 
     def __init__(self) -> None:
+        _enable_windows_dpi_awareness()
         super().__init__()
-        self.title("OPlus 电池健康检测工具 (OPPO / OnePlus)")
-        self.geometry("860x700")
-        self.minsize(780, 620)
+        self._window_dpi = 0
+        self._window_scale = 1.0
+        self._apply_dpi_scaling()
+        self.title("OPlus 电池健康检测工具 (OPPO / OnePlus / Realme)")
+        self.geometry(f"{round(860 * self._window_scale)}x{round(700 * self._window_scale)}")
+        self.minsize(round(780 * self._window_scale), round(620 * self._window_scale))
         icon_png = os.path.join(os.path.dirname(os.path.abspath(__file__)), "AppIcon.png")
         if os.path.isfile(icon_png):
             try:
@@ -198,23 +265,41 @@ class BatteryMonitorApp(tk.Tk):
 
         self._setup_styles()
         self._build_ui()
+        self.bind("<Configure>", self._on_configure, add="+")
 
         if not self.adb_path:
             messagebox.showerror(
                 "未找到 ADB",
-                "未能在本机找到 adb 工具，请先安装 Android platform-tools（例如 brew install android-platform-tools）。",
+                "未找到 ADB。请安装 Android Platform Tools 并加入 PATH，"
+                "或将 adb.exe 及配套 DLL 放入程序目录下的 platform-tools 文件夹。",
             )
         else:
             self.refresh_devices()
 
+    def _apply_dpi_scaling(self) -> None:
+        dpi = _get_window_dpi(self)
+        if dpi == self._window_dpi:
+            return
+        self._window_dpi = dpi
+        self._window_scale = _dpi_to_window_scale(dpi)
+        self.tk.call("tk", "scaling", _dpi_to_tk_scaling(dpi))
+
+    def _on_configure(self, event: tk.Event) -> None:
+        # A Configure event is generated when moving between monitors.
+        if event.widget is self:
+            self._apply_dpi_scaling()
+
     def _setup_styles(self) -> None:
         style = ttk.Style(self)
-        if "aqua" in style.theme_names():
-            style.theme_use("aqua")
-        style.configure("CardTitle.TLabel", font=("PingFang SC", 11), foreground="#666666")
-        style.configure("CardValue.TLabel", font=("PingFang SC", 20, "bold"))
-        style.configure("CardSub.TLabel", font=("PingFang SC", 11), foreground="#444444")
-        style.configure("Section.TLabelframe.Label", font=("PingFang SC", 12, "bold"))
+        preferred_themes = ("vista", "xpnative") if os.name == "nt" else ("aqua",)
+        for theme in preferred_themes:
+            if theme in style.theme_names():
+                style.theme_use(theme)
+                break
+        style.configure("CardTitle.TLabel", font=(UI_FONT, 11), foreground="#666666")
+        style.configure("CardValue.TLabel", font=(UI_FONT, 20, "bold"))
+        style.configure("CardSub.TLabel", font=(UI_FONT, 11), foreground="#444444")
+        style.configure("Section.TLabelframe.Label", font=(UI_FONT, 12, "bold"))
 
     def _build_ui(self) -> None:
         root = ttk.Frame(self, padding=14)
@@ -243,7 +328,7 @@ class BatteryMonitorApp(tk.Tk):
         # Device header banner
         header = ttk.LabelFrame(root, text="设备概览", style="Section.TLabelframe", padding=10)
         header.pack(fill=tk.X, pady=(0, 10))
-        self.header_label = ttk.Label(header, text="等待连接设备...", font=("PingFang SC", 12))
+        self.header_label = ttk.Label(header, text="等待连接设备...", font=(UI_FONT, 12))
         self.header_label.pack(anchor="w")
 
         # 4 Hero Metric Cards
@@ -299,7 +384,7 @@ class BatteryMonitorApp(tk.Tk):
         log_box = ttk.LabelFrame(root, text="诊断提示与原始日志片段", style="Section.TLabelframe", padding=8)
         log_box.pack(fill=tk.BOTH, expand=True)
 
-        self.log_text = scrolledtext.ScrolledText(log_box, height=8, font=("Menlo", 11), wrap=tk.WORD)
+        self.log_text = scrolledtext.ScrolledText(log_box, height=8, font=(MONO_FONT, 11), wrap=tk.WORD)
         self.log_text.pack(fill=tk.BOTH, expand=True)
         self.log_text.configure(state=tk.DISABLED)
 
@@ -315,7 +400,9 @@ class BatteryMonitorApp(tk.Tk):
         frame.grid(row=0, column=col, sticky="nsew", padx=4)
         val_lbl = ttk.Label(frame, text="--", style="CardValue.TLabel")
         val_lbl.pack(anchor="w", pady=(2, 4))
-        sub_lbl = ttk.Label(frame, text="--", style="CardSub.TLabel", wraplength=175)
+        sub_lbl = ttk.Label(
+            frame, text="--", style="CardSub.TLabel", wraplength=round(175 * self._window_scale)
+        )
         sub_lbl.pack(anchor="w")
         return {"val": val_lbl, "sub": sub_lbl}
 
@@ -324,7 +411,7 @@ class BatteryMonitorApp(tk.Tk):
         parent.columnconfigure(1, weight=1)
         for idx, (key, title) in enumerate(rows):
             ttk.Label(parent, text=title, foreground="#555555").grid(row=idx, column=0, sticky="w", pady=2)
-            val = ttk.Label(parent, text="--", font=("PingFang SC", 11, "bold"))
+            val = ttk.Label(parent, text="--", font=(UI_FONT, 11, "bold"))
             val.grid(row=idx, column=1, sticky="e", pady=2)
             labels[key] = val
         return labels

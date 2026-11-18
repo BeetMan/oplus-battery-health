@@ -8,29 +8,60 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
 
 
-COMMON_ADB_PATHS = [
-    "/opt/homebrew/bin/adb",
-    "/usr/local/bin/adb",
-    os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"),
-    os.path.expanduser("~/Android/Sdk/platform-tools/adb"),
-]
+if os.name == "nt":
+    COMMON_ADB_PATHS = [
+        os.path.expanduser(r"~/AppData/Local/Android/Sdk/platform-tools/adb.exe"),
+        os.path.expanduser(r"~/platform-tools/adb.exe"),
+    ]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        COMMON_ADB_PATHS.insert(0, os.path.join(local_app_data, "Android", "Sdk", "platform-tools", "adb.exe"))
+else:
+    COMMON_ADB_PATHS = [
+        "/opt/homebrew/bin/adb",
+        "/usr/local/bin/adb",
+        os.path.expanduser("~/Library/Android/sdk/platform-tools/adb"),
+        os.path.expanduser("~/Android/Sdk/platform-tools/adb"),
+    ]
+
+
+def _is_executable_file(path: str) -> bool:
+    return os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK))
 
 
 def find_adb() -> str | None:
-    """Locate the adb executable (bundled in .app or installed on host)."""
-    bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adb")
-    if os.path.isfile(bundled) and os.access(bundled, os.X_OK):
-        return bundled
+    """Locate adb in an app bundle, beside the app, or on the host."""
+    override = os.environ.get("OPLUS_ADB")
+    if override and _is_executable_file(override):
+        return os.path.abspath(override)
+
+    exe_name = "adb.exe" if os.name == "nt" else "adb"
+    search_dirs = [os.path.dirname(os.path.abspath(__file__))]
+    bundle_dir = getattr(sys, "_MEIPASS", None)
+    if bundle_dir:
+        search_dirs.insert(0, bundle_dir)
+    if getattr(sys, "frozen", False):
+        search_dirs.append(os.path.dirname(os.path.abspath(sys.executable)))
+
+    for directory in dict.fromkeys(search_dirs):
+        for candidate in (
+            os.path.join(directory, "platform-tools", exe_name),
+            os.path.join(directory, exe_name),
+        ):
+            if _is_executable_file(candidate):
+                return candidate
+
     from_path = shutil.which("adb")
     if from_path:
         return from_path
     for candidate in COMMON_ADB_PATHS:
-        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+        if _is_executable_file(candidate):
             return candidate
     return None
 
@@ -45,6 +76,7 @@ def _run_adb(
     if serial:
         cmd.extend(["-s", serial])
     cmd.extend(args)
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     try:
         proc = subprocess.run(
             cmd,
@@ -53,6 +85,7 @@ def _run_adb(
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
+            creationflags=creationflags,
         )
         return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired:
