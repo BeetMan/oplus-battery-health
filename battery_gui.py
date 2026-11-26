@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+from datetime import datetime
 
 try:
     import tkinter as tk
@@ -26,13 +27,25 @@ except ModuleNotFoundError:
 from battery_core import (
     AdbDevice,
     BatteryReport,
+    LogcatWatcher,
+    capture_logcat,
     collect_battery_report,
     connect_wireless,
+    data_dir,
     discover_mdns,
     find_adb,
     format_report_text,
+    _merge_streamed_gauge,
+    _parse_logcat_lines,
+    list_battery_sysfs,
     list_devices,
+    load_gauge_cache,
     pair_wireless,
+    read_log_buffer_sizes,
+    safe_name,
+    save_gauge_cache,
+    set_log_buffer_size,
+    summarize_tags,
 )
 
 UI_FONT = "Microsoft YaHei UI" if os.name == "nt" else "PingFang SC"
@@ -258,14 +271,18 @@ class BatteryMonitorApp(tk.Tk):
         self.adb_path = find_adb()
         self.devices: list[AdbDevice] = []
         self.current_report: BatteryReport | None = None
-        # Retain last observed GaugeInfo per serial during this session in case logcat rotates
-        self.gauge_cache: dict[str, dict[str, int | str | None]] = {}
+        # Last observed gauge record (GaugeInfo / charge_monitor) per device, persisted so it survives restarts and
+        # wireless port changes (keyed by device_key, falling back to serial).
+        self.gauge_cache: dict[str, dict[str, int | str | None]] = load_gauge_cache()
+        self.watchers: dict[str, LogcatWatcher] = {}
         self._busy = False
+        self._capture_busy = False
         self._auto_job: str | None = None
 
         self._setup_styles()
         self._build_ui()
         self.bind("<Configure>", self._on_configure, add="+")
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         if not self.adb_path:
             messagebox.showerror(
@@ -324,6 +341,22 @@ class BatteryMonitorApp(tk.Tk):
         ttk.Checkbutton(top, text="自动刷新(5s)", variable=self.auto_var, command=self._toggle_auto).pack(
             side=tk.LEFT, padx=(6, 0)
         )
+
+        # Logcat toolbox: GaugeInfo is logged rarely and the ring buffer holds ~15 s,
+        # so capture it live, enlarge the buffer, or hunt for the firmware's tags.
+        tools = ttk.Frame(root)
+        tools.pack(fill=tk.X, pady=(0, 10))
+        self.watch_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(tools, text="常驻监听 logcat", variable=self.watch_var, command=self._toggle_watch).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(tools, text="调大日志缓冲区 (4M)", command=self._enlarge_log_buffer).pack(
+            side=tk.LEFT, padx=(10, 3)
+        )
+        ttk.Button(tools, text="抓包 30 秒", command=self._run_capture).pack(side=tk.LEFT, padx=3)
+        ttk.Button(tools, text="查看节点权限", command=self._show_sysfs_perms).pack(side=tk.LEFT, padx=3)
+        self.watch_label = ttk.Label(tools, text="未开启", foreground="#666666")
+        self.watch_label.pack(side=tk.LEFT, padx=(12, 0))
 
         # Device header banner
         header = ttk.LabelFrame(root, text="设备概览", style="Section.TLabelframe", padding=10)
@@ -420,6 +453,170 @@ class BatteryMonitorApp(tk.Tk):
         if self.adb_path:
             WirelessDialog(self, self.adb_path)
 
+    # ----- logcat toolbox -------------------------------------------------
+
+    def _toggle_watch(self) -> None:
+        if self.watch_var.get():
+            if self._ensure_watcher() is not None:
+                self.status_label.config(
+                    text="常驻监听已开启：现在拔掉再插回充电器，几秒后点「刷新」即可读到循环次数 / 驱动 SOH"
+                )
+        else:
+            for watcher in self.watchers.values():
+                watcher.stop()
+            self.watchers.clear()
+        self._update_watch_label()
+
+    def _ensure_watcher(self) -> LogcatWatcher | None:
+        """Return a running watcher for the selected device, (re)starting it if needed."""
+        dev = self._selected_device()
+        if not self.adb_path or not dev or dev.state != "device":
+            return None
+        watcher = self.watchers.get(dev.serial)
+        if watcher is None:
+            watcher = LogcatWatcher(self.adb_path, dev.serial)
+            self.watchers[dev.serial] = watcher
+        if not watcher.is_alive():
+            watcher.error = ""
+            watcher.start()
+        return watcher
+
+    def _update_watch_label(self) -> None:
+        if not self.watch_var.get():
+            self.watch_label.config(text="未开启", foreground="#666666")
+            return
+        dev = self._selected_device()
+        watcher = self.watchers.get(dev.serial) if dev else None
+        if watcher is None:
+            self.watch_label.config(text="等待选择设备", foreground="#666666")
+        elif not watcher.is_alive():
+            self.watch_label.config(text=f"已停止：{watcher.error or '未知原因'}", foreground="#b00020")
+        else:
+            name = watcher.log_path.name if watcher.log_path else ""
+            self.watch_label.config(text=f"已捕获 {watcher.count()} 行 · {name}", foreground="#1b7f3b")
+
+    def _enlarge_log_buffer(self) -> None:
+        dev = self._selected_device()
+        if not self.adb_path or not dev:
+            return
+
+        def worker() -> None:
+            before = read_log_buffer_sizes(self.adb_path, dev.serial)
+            ok, msg = set_log_buffer_size(self.adb_path, dev.serial, "4M")
+            after = read_log_buffer_sizes(self.adb_path, dev.serial)
+
+            def done() -> None:
+                fmt = lambda sizes: ", ".join(f"{k}={v}" for k, v in sizes.items()) or "未知"  # noqa: E731
+                if ok:
+                    messagebox.showinfo("日志缓冲区", f"{msg}\n\n调整前：{fmt(before)}\n调整后：{fmt(after)}")
+                else:
+                    messagebox.showerror("日志缓冲区", f"{msg}\n当前：{fmt(before)}")
+                self.status_label.config(text=msg)
+
+            self._safe_after(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _run_capture(self, seconds: int = 30) -> None:
+        dev = self._selected_device()
+        if not self.adb_path or not dev or self._capture_busy:
+            return
+        if not messagebox.askyesno(
+            "抓包 30 秒",
+            "接下来 30 秒会记录全部 logcat，并保留含 fcc / cc / soh / soc 的行，\n"
+            "用来确认当前固件到底用哪个标签打印电量计数据。\n\n"
+            "点击「确定」后请拔掉再插回一次充电器（循环次数在拔电瞬间记录）。",
+        ):
+            return
+        self._capture_busy = True
+        self._capture_countdown(seconds)
+
+        def worker() -> None:
+            error = ""
+            try:
+                lines = capture_logcat(self.adb_path, dev.serial, seconds=float(seconds))
+            except Exception as exc:  # noqa: BLE001 - surfaced in the status bar
+                lines, error = [], str(exc)
+            out_path = data_dir() / "logs" / f"capture-{safe_name(dev.serial)}-{datetime.now():%Y%m%d-%H%M%S}.txt"
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+            except OSError as exc:
+                error = error or f"保存失败: {exc}"
+
+            def done() -> None:
+                self._capture_busy = False
+                if error and not lines:
+                    self.status_label.config(text=f"抓包失败: {error}")
+                    return
+                tags = summarize_tags(lines)
+                probe = BatteryReport()
+                _parse_logcat_lines(
+                    "\n".join(lines), probe, kinds=("gauge", "charge_time", "kevent", "real_soc")
+                )
+                shown = lines[-300:]
+                parts = [
+                    f"[抓包] 共 {len(lines)} 行匹配（显示最后 {len(shown)} 行），已保存到 {out_path}",
+                    "[抓包] 标签统计: " + (", ".join(f"{tag}×{n}" for tag, n in tags) or "无"),
+                ]
+                if probe.cycle_count is not None or probe.gauge_fcc_mah is not None:
+                    parts.append(
+                        "[抓包] 直接解析到电量计数据: "
+                        f"循环 {probe.cycle_count} 次, FCC {probe.gauge_fcc_mah} mAh, SOH {probe.gauge_batt_soh}%"
+                        + (f"，记录时间 {probe.kevent_time}" if probe.kevent_time else "")
+                    )
+                    # Surface the values immediately instead of waiting for the next refresh.
+                    current = self.current_report
+                    if current is not None and current.cycle_count is None:
+                        _merge_streamed_gauge(probe, current)
+                        self._merge_gauge_cache(current)
+                        self._render_report(current)
+                self._set_log_text("\n\n".join(parts) + "\n\n" + "\n".join(shown))
+                self.status_label.config(text=f"抓包完成：{len(lines)} 行匹配，已保存到 {out_path.name}")
+
+            self._safe_after(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _capture_countdown(self, remaining: int) -> None:
+        if remaining <= 0 or not self._capture_busy:
+            return
+        self.status_label.config(text=f"抓包中… 剩余 {remaining} 秒，请拔掉再插回充电器")
+        self.after(1000, lambda: self._capture_countdown(remaining - 1))
+
+    def _show_sysfs_perms(self) -> None:
+        dev = self._selected_device()
+        if not self.adb_path or not dev:
+            return
+        self.status_label.config(text="正在读取 sysfs 节点权限...")
+
+        def worker() -> None:
+            try:
+                text = list_battery_sysfs(self.adb_path, dev.serial)
+                error = ""
+            except Exception as exc:  # noqa: BLE001
+                text, error = "", str(exc)
+
+            def done() -> None:
+                self._set_log_text((text or "（无输出）") + (f"\n\n错误: {error}" if error else ""))
+                self.status_label.config(text="节点权限已显示（r 代表当前 adb 用户可读）")
+
+            self._safe_after(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_log_text(self, text: str) -> None:
+        self.log_text.configure(state=tk.NORMAL)
+        self.log_text.delete("1.0", tk.END)
+        self.log_text.insert("1.0", text)
+        self.log_text.configure(state=tk.DISABLED)
+
+    def _on_close(self) -> None:
+        for watcher in self.watchers.values():
+            watcher.stop()
+        save_gauge_cache(self.gauge_cache)
+        self.destroy()
+
     def _toggle_auto(self) -> None:
         if self._auto_job is not None:
             self.after_cancel(self._auto_job)
@@ -496,12 +693,27 @@ class BatteryMonitorApp(tk.Tk):
             self.status_label.config(text=f"正在读取 {dev.serial} 电池数据...")
             self.refresh_btn.config(state=tk.DISABLED)
 
+        # tkinter is not thread-safe: touch widgets here, not inside the worker.
+        stream_lines = ""
+        if self.watch_var.get():
+            watcher = self._ensure_watcher()
+            if watcher is not None:
+                stream_lines = watcher.lines_text()
+
         def worker() -> None:
-            report = collect_battery_report(self.adb_path, dev.serial)
+            try:
+                report = collect_battery_report(self.adb_path, dev.serial, log_lines=stream_lines or None)
+                error = ""
+            except Exception as exc:  # noqa: BLE001 - never leave the UI stuck busy
+                report, error = None, str(exc)
 
             def apply() -> None:
                 self._busy = False
                 self.refresh_btn.config(state=tk.NORMAL)
+                self._update_watch_label()
+                if report is None:
+                    self.status_label.config(text=f"读取失败: {error}")
+                    return
                 self._merge_gauge_cache(report)
                 self.current_report = report
                 self._render_report(report)
@@ -512,26 +724,34 @@ class BatteryMonitorApp(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _merge_gauge_cache(self, report: BatteryReport) -> None:
-        cache = self.gauge_cache.setdefault(report.serial, {})
+        cache = self.gauge_cache.setdefault(report.device_key or report.serial, {})
+        snippet_labels = ("GaugeInfo", "charge_monitor")
         if report.gauge_fcc_mah is not None:
             cache["gauge_fcc_mah"] = report.gauge_fcc_mah
             cache["gauge_batt_soh"] = report.gauge_batt_soh
             cache["cycle_count"] = report.cycle_count
             cache["gauge_real_soc"] = report.gauge_real_soc
             cache["gauge_log_time"] = report.gauge_log_time
-            if "GaugeInfo" in report.raw_snippets:
-                cache["GaugeInfo_raw"] = report.raw_snippets["GaugeInfo"]
+            cache["kevent_time"] = report.kevent_time
+            cache["kevent_reason"] = report.kevent_reason
+            for label in snippet_labels:
+                if label in report.raw_snippets:
+                    cache[f"{label}_raw"] = report.raw_snippets[label]
         elif cache:
-            # Fill missing GaugeInfo fields from earlier capture in the same session
+            # Fill missing gauge fields from an earlier capture of this device
             report.gauge_fcc_mah = cache.get("gauge_fcc_mah")  # type: ignore[assignment]
             report.gauge_batt_soh = cache.get("gauge_batt_soh")  # type: ignore[assignment]
             report.cycle_count = cache.get("cycle_count")  # type: ignore[assignment]
             if report.gauge_real_soc is None:
                 report.gauge_real_soc = cache.get("gauge_real_soc")  # type: ignore[assignment]
-            report.gauge_log_time = f"{cache.get('gauge_log_time', '')} (会话缓存)"
-            if "GaugeInfo_raw" in cache and "GaugeInfo" not in report.raw_snippets:
-                report.raw_snippets["GaugeInfo (会话缓存)"] = str(cache["GaugeInfo_raw"])
-            report.warnings = [w for w in report.warnings if "暂无 GaugeInfo" not in w]
+            report.gauge_log_time = f"{cache.get('gauge_log_time', '')} (历史缓存)".strip()
+            report.kevent_time = f"{cache.get('kevent_time', '')} (历史缓存)".strip()
+            report.kevent_reason = str(cache.get("kevent_reason") or "")
+            for label in snippet_labels:
+                if f"{label}_raw" in cache and label not in report.raw_snippets:
+                    report.raw_snippets[f"{label} (历史缓存)"] = str(cache[f"{label}_raw"])
+            report.warnings = [w for w in report.warnings if not w.startswith("未读到循环次数")]
+        save_gauge_cache(self.gauge_cache)
 
     def _render_report(self, r: BatteryReport) -> None:
         name = r.market_name or f"{r.brand} {r.model}".strip() or r.serial
@@ -565,7 +785,7 @@ class BatteryMonitorApp(tk.Tk):
         # Card 3: Cycle count
         self.card_cycle["val"].config(text=f"{r.cycle_count} 次" if r.cycle_count is not None else "--")
         self.card_cycle["sub"].config(
-            text=f"上报时间 {r.gauge_log_time}" if r.gauge_log_time else "需充放电触发 GaugeInfo"
+            text=f"上报时间 {r.gauge_log_time}" if r.gauge_log_time else "监听开启后拔插充电器可读取"
         )
 
         # Card 4: Live level & Rm
@@ -637,8 +857,12 @@ class BatteryMonitorApp(tk.Tk):
         log_lines: list[str] = []
         for w in r.warnings:
             log_lines.append(f"[提示] {w}")
+        if r.log_source:
+            log_lines.append(f"[日志来源] {r.log_source}")
         if r.root_sysfs:
             log_lines.append("[Root Sysfs] " + ", ".join(f"{k}={v}" for k, v in r.root_sysfs.items()))
+        if r.sysfs:
+            log_lines.append("[power_supply] " + ", ".join(f"{k}={v}" for k, v in r.sysfs.items()))
         for label, snippet in r.raw_snippets.items():
             log_lines.append(f"[{label}] {snippet}")
         if not log_lines:

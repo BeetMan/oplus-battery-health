@@ -7,9 +7,13 @@
 ## 核心功能
 
 - 有线 USB 与无线 ADB，支持无线配对、连接及 mDNS 自动发现。
-- 对比设计容量、ChargerInfo FCC、GaugeInfo FCC、charge_time FCC、系统健康度基线与驱动 SOH。
-- 读取循环次数、真实 SOC、剩余容量、电压、电流、功率和温度。
-- 会话内缓存 GaugeInfo，避免 logcat 环形缓冲滚动后丢失循环次数。
+- 对比设计容量、ChargerInfo FCC、驱动 FCC（`batt_fcc`）、charge_time FCC、系统健康度基线与驱动 SOH。
+- 读取循环次数（`batt_cc`）、真实 SOC、剩余容量、电压、电流、功率和温度。
+- 兼容两代固件的电量计输出：旧固件的 `ostats_tpd` GaugeInfo 行，以及 ColorOS 17 起**拔掉充电器瞬间**写入的 `BSP_KEVENT_RECORD` charge_monitor 记录；真实 SOC / 显示电量取自 `ostats_pullerd` 的 `realLevel / uiLevel`。
+- 电量计记录持久缓存：循环次数等低频数据抓到一次后按设备保存，换无线端口或重启程序都不会丢。
+- **常驻监听 logcat**：启动后持续采集并落盘，不再依赖只能保留十几秒的环形缓冲区快照。
+- **抓包 30 秒**：记录全部日志并筛出含 `fcc / cc / soh / soc` 的行，附标签统计，用来确认新固件把电量计数据挪到了哪个标签。
+- 一键调大手机日志缓冲区（`adb logcat -G 4M`，重启后恢复），以及免 Root 的 `power_supply` 节点读取与权限查看。
 - Windows 目录版可内置官方 ADB，无需另外安装 Python 或 Platform Tools，也无需在临时目录解压。
 - 支持 Windows Per-Monitor V2 HiDPI，按 100% / 150% / 200% 等显示缩放调整字体与窗口，并在跨显示器时更新。
 
@@ -88,7 +92,10 @@ python3 build_app.py
 
 1. 在手机打开「开发者选项 → 无线调试」。
 2. 点击工具中的「无线配对/连接」。首次配对时，在手机点击「使用配对码配对设备」，填入配对地址和 6 位配对码。
-3. 若提示暂无 GaugeInfo，保持连接并插拔一次充电器，等待数秒后刷新。
+3. 若提示「未读到循环次数 / 驱动 batt_soh」：新固件只在**拔掉充电器的那一刻**写一条 charge_monitor 记录，而 logcat 环形缓冲区通常只有 256 KiB（约十几秒），点刷新时早就没了。勾选「常驻监听 logcat」，拔掉再插回充电器，等几秒后刷新；或点「抓包 30 秒」并在倒计时内拔插充电器。旧固件则依赖 `ostats_tpd` 的 GaugeInfo 行。仍没有就看抓包结果的标签统计，把陌生的新标签补充进 `battery_core.LOGCAT_TAGS`。
+4. 也可以先点「调大日志缓冲区 (4M)」让快照保留更久，或点「查看节点权限」看 `charge_full` / `cycle_count` 等节点是否对免 Root 可读（Find N3 的 ColorOS 17 上整个目录对 shell 都是 `Permission denied`）。
+
+常驻监听的原始日志和抓包结果保存在 `~/.oplus_battery_health/logs/`（可用环境变量 `OPLUS_BATTERY_DATA_DIR` 改位置），电量计记录缓存在同目录的 `gauge_cache.json`。
 
 ## 测试
 
