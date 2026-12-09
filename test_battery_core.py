@@ -165,7 +165,7 @@ class _FakeProc:
         self._lines = lines
         self._hold_open = hold_open
         self._eof = threading.Event()
-        self.returncode = 0
+        self.returncode = None
         self.terminated = False
         self.stdout = self._iter()
 
@@ -174,14 +174,18 @@ class _FakeProc:
             yield line
         if self._hold_open:
             self._eof.wait(5)
-        return
+        self.returncode = 0
+
+    def poll(self) -> int | None:
+        return self.returncode
 
     def terminate(self) -> None:
         self.terminated = True
         self._eof.set()
 
     def wait(self, timeout: float | None = None) -> int:
-        return 0
+        self.returncode = 0
+        return self.returncode
 
     def kill(self) -> None:
         self.terminated = True
@@ -257,6 +261,61 @@ class LogcatCaptureTests(unittest.TestCase):
                 self.assertEqual(watcher.error, "")
                 watcher.stop()
             self.assertIn("batt_cc=212", watcher.lines_text())
+
+    def test_watcher_stops_adb_started_during_stop(self) -> None:
+        startup = threading.Event()
+        release = threading.Event()
+        fake = _FakeProc([])
+
+        def start_adb(*args, **kwargs):
+            startup.set()
+            release.wait(5)
+            return fake
+
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = core.LogcatWatcher("adb", "s1", log_dir=Path(tmp))
+            with mock.patch.object(core.subprocess, "Popen", side_effect=start_adb):
+                watcher.start()
+                self.addCleanup(release.set)
+                self.assertTrue(startup.wait(2))
+                reader = watcher._thread
+                assert reader is not None
+                join = reader.join
+
+                def allow_startup_then_join(timeout=None):
+                    release.set()
+                    join(timeout)
+
+                with mock.patch.object(reader, "join", side_effect=allow_startup_then_join):
+                    watcher.stop()
+            self.assertTrue(fake.terminated)
+            self.assertFalse(watcher.is_alive())
+            self.assertEqual(watcher.error, "")
+
+    def test_watcher_reports_log_open_failure_without_starting_adb(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = core.LogcatWatcher("adb", "s1", log_dir=Path(tmp))
+            with mock.patch.object(Path, "open", side_effect=PermissionError("read-only log")):
+                with mock.patch.object(core.subprocess, "Popen") as popen:
+                    watcher.start()
+                    watcher.wait(timeout=2)
+                    popen.assert_not_called()
+            self.assertFalse(watcher.is_alive())
+            self.assertIn("read-only log", watcher.error)
+
+    def test_watcher_stops_adb_after_log_write_failure(self) -> None:
+        fake = _FakeProc([self.CHARGER + "\n"])
+        file = mock.MagicMock()
+        file.__enter__.return_value.write.side_effect = [None, OSError("disk full")]
+        with tempfile.TemporaryDirectory() as tmp:
+            watcher = core.LogcatWatcher("adb", "s1", log_dir=Path(tmp))
+            with mock.patch.object(Path, "open", return_value=file):
+                with mock.patch.object(core.subprocess, "Popen", return_value=fake):
+                    watcher.start()
+                    watcher.wait(timeout=2)
+            self.assertTrue(fake.terminated)
+            self.assertFalse(watcher.is_alive())
+            self.assertIn("disk full", watcher.error)
 
     def test_watcher_unexpected_exit_is_still_reported(self) -> None:
         fake = _FakeProc([self.CHARGER + "\n"], hold_open=False)
@@ -394,8 +453,9 @@ class LogcatCaptureTests(unittest.TestCase):
                 # The snapshot must listen to the tags that carry the record on this firmware.
                 self.assertIn("BSP_KEVENT_RECORD:E", cmd)
                 self.assertIn("ostats_pullerd:D", cmd)
-                # 256 KiB ring buffer: only the 5-second ChargerInfo polls survived.
-                return 0, self.CHARGER + "\n", ""
+                # The small ring buffer still has charge_time, but not the earlier realLevel pair.
+                charge_time = "11-26 23:09:25.000  1234  1301 D charge_time: fcc=4100 reserve_soc=9"
+                return 0, self.CHARGER + "\n" + charge_time + "\n", ""
             return 0, "", ""
 
         stream = ParserTests.KEVENT_SLOW + "\n" + ParserTests.REAL_LEVEL + "\n"
@@ -404,6 +464,7 @@ class LogcatCaptureTests(unittest.TestCase):
 
         # Cycle count / SOH / FCC come from the unplugged record, live charger telemetry from the snapshot.
         self.assertEqual(report.cycle_count, 1074)
+        self.assertEqual(report.cycle_log_time, "11-26 23:09:18.750")
         self.assertEqual(report.gauge_batt_soh, 93)
         self.assertEqual(report.gauge_fcc_mah, 3905)
         self.assertEqual(report.charger_fcc_mah, 4126)

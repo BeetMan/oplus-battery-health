@@ -179,6 +179,8 @@ class BatteryReport:
     real_soc_log_time: str = ""
     warnings: list[str] = field(default_factory=list)
     raw_snippets: dict[str, str] = field(default_factory=dict)
+    cycle_log_time: str = ""
+    cached_gauge_fields: list[str] = field(default_factory=list)
 
     @property
     def best_fcc_mah(self) -> int | None:
@@ -454,73 +456,91 @@ class LogcatWatcher:
         if self.is_alive():
             return True
         self._stop_requested = False
+        self.error = ""
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
         return True
 
     def stop(self) -> None:
         """Terminate adb and wait for the reader thread, so start() can restart immediately."""
-        self._stop_requested = True
-        proc = self._proc
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
+        with self._lock:
+            self._stop_requested = True
+            proc = self._proc
             self._proc = None
+        if proc is not None:
+            self._terminate(proc)
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
-            # Only the exit path of a stopping reader is awaited; adb has already been
-            # terminated above, so stdout reaches EOF right away.
             thread.join(timeout=2)
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen) -> None:
+        try:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        except OSError:
+            pass
 
     def _run(self) -> None:
         cmd = [self.adb_path, "-s", self.serial, "logcat", "-b", "all", "-v", "threadtime", "-s", *self.tags]
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        proc = None
         try:
             self.log_dir.mkdir(parents=True, exist_ok=True)
             self._log_path = self.log_dir / f"logcat-{safe_name(self.serial)}-{datetime.now():%Y%m%d}.log"
-            self._proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                creationflags=creationflags,
-            )
-        except OSError as exc:
-            self.error = f"无法启动 adb logcat: {exc}"
+            with self._log_path.open("a", encoding="utf-8", errors="replace") as log_fh:
+                if self._stop_requested:
+                    return
+                log_fh.write(f"# --- watcher started {datetime.now():%Y-%m-%d %H:%M:%S} ---\n")
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    creationflags=creationflags,
+                )
+                with self._lock:
+                    self._proc = proc
+                    stopping = self._stop_requested
+                assert proc.stdout is not None
+                if not stopping:
+                    for raw in proc.stdout:
+                        line = raw.rstrip("\r\n")
+                        if not line:
+                            continue
+                        with self._lock:
+                            self._lines.append(line)
+                            if len(self._lines) > self.MAX_LINES:
+                                del self._lines[: len(self._lines) - self.MAX_LINES]
+                        log_fh.write(line + "\n")
+                log_fh.write(f"# --- watcher stopped {datetime.now():%Y-%m-%d %H:%M:%S} ---\n")
+        except (OSError, ValueError) as exc:
+            if not self._stop_requested:
+                self.error = f"监听 adb logcat 失败: {exc}"
             return
-        proc = self._proc
-        assert proc is not None and proc.stdout is not None and self._log_path is not None
-        with self._log_path.open("a", encoding="utf-8", errors="replace") as log_fh:
-            log_fh.write(f"# --- watcher started {datetime.now():%Y-%m-%d %H:%M:%S} ---\n")
-            try:
-                for raw in proc.stdout:
-                    line = raw.rstrip("\r\n")
-                    if not line:
-                        continue
-                    with self._lock:
-                        self._lines.append(line)
-                        if len(self._lines) > self.MAX_LINES:
-                            del self._lines[: len(self._lines) - self.MAX_LINES]
-                    log_fh.write(line + "\n")
-            except (OSError, ValueError):
-                pass
-            log_fh.write(f"# --- watcher stopped {datetime.now():%Y-%m-%d %H:%M:%S} ---\n")
-        # adb exited on its own: device disconnected or adb server restarted. A stop()
-        # requested by the user is a normal shutdown and must not be reported as one.
+        finally:
+            if proc is not None:
+                with self._lock:
+                    # stop() takes ownership of any process it has already seen.
+                    owns_process = self._proc is proc
+                    if owns_process:
+                        self._proc = None
+                if owns_process and proc.poll() is None:
+                    self._terminate(proc)
+                if proc.stdout is not None:
+                    proc.stdout.close()
         if self._stop_requested:
             return
         if proc.returncode not in (None, 0):
             self.error = f"adb logcat 已退出 (exit {proc.returncode})，设备可能已断开"
-        elif not self.error:
+        else:
             self.error = "adb logcat 已断开，设备可能已断开连接"
 
 
@@ -700,6 +720,7 @@ def _parse_logcat_lines(
         report.gauge_fcc_mah = fcc
         report.gauge_batt_soh = _to_int(fields.get("batt_soh"))
         report.cycle_count = _to_int(fields.get("batt_cc"))
+        report.cycle_log_time = report.gauge_log_time if report.cycle_count is not None else ""
         report.kevent_time = fields.get("time", "").strip("[]")
         report.kevent_reason = " / ".join(
             x for x in (fields.get("type_reason"), fields.get("flag_reason")) if x
@@ -732,6 +753,7 @@ def _parse_logcat_lines(
         report.gauge_fcc_mah = _to_int(kv.get("batt_fcc"))
         report.gauge_batt_soh = _to_int(kv.get("batt_soh"))
         report.cycle_count = _to_int(kv.get("batt_cc"))
+        report.cycle_log_time = report.gauge_log_time if report.cycle_count is not None else ""
         if report.batt_temp_c is None:
             bt = _to_int(kv.get("batt_temp"))
             if bt is not None:
@@ -829,16 +851,32 @@ _STREAM_SNIPPETS = ("GaugeInfo", "charge_time", "charge_monitor", "ostats_puller
 def _merge_streamed_gauge(streamed: BatteryReport, report: BatteryReport) -> bool:
     """Fill gauge / charge_time / charge_monitor values from a live logcat stream where the snapshot has none."""
     changed = False
+    if "ostats_pullerd" in streamed.raw_snippets and "ostats_pullerd" not in report.raw_snippets:
+        report.gauge_real_soc = streamed.gauge_real_soc
+        report.reserve_soc = streamed.reserve_soc
+        report.real_soc_log_time = streamed.real_soc_log_time
+        changed = True
+    from_stream = set()
     for name in _STREAM_FIELDS:
         if getattr(report, name) in (None, "") and getattr(streamed, name) not in (None, ""):
             setattr(report, name, getattr(streamed, name))
-            changed = True
+            from_stream.add(name)
+    if "cycle_count" in from_stream:
+        report.cycle_log_time = streamed.cycle_log_time
     if report.batt_temp_c is None and streamed.batt_temp_c is not None:
         report.batt_temp_c = streamed.batt_temp_c
     for label in _STREAM_SNIPPETS:
-        if label in streamed.raw_snippets and label not in report.raw_snippets:
-            report.raw_snippets[label] = streamed.raw_snippets[label]
-    return changed
+        snippet = streamed.raw_snippets.get(label)
+        if snippet and label not in report.raw_snippets:
+            report.raw_snippets[label] = snippet
+        elif (
+            snippet
+            and label in ("GaugeInfo", "charge_monitor")
+            and from_stream.intersection(("cycle_count", "gauge_batt_soh"))
+            and snippet != report.raw_snippets[label]
+        ):
+            report.raw_snippets[f"{label} (常驻监听)"] = snippet
+    return changed or bool(from_stream)
 
 
 def _read_root_sysfs(adb_path: str, serial: str) -> dict[str, str]:
@@ -1004,6 +1042,12 @@ def collect_battery_report(
 
 def format_report_text(r: BatteryReport) -> str:
     title_name = r.market_name or f"{r.brand} {r.model}".strip() or r.serial
+    soh_source = "（历史缓存）" if "gauge_batt_soh" in r.cached_gauge_fields else ""
+    cycle_source = "（历史缓存）" if "cycle_count" in r.cached_gauge_fields else ""
+    if r.cycle_log_time and cycle_source:
+        cycle_source = f"（历史缓存 {r.cycle_log_time}）"
+    soc_source = "（历史缓存）" if "gauge_real_soc" in r.cached_gauge_fields else ""
+    gauge_record = "记录来源" if r.cycle_log_time == r.gauge_log_time else "FCC 记录来源"
     lines = [
         f"=== OPlus 电池健康诊断报告 ({r.timestamp}) ===",
         f"设备名称: {title_name} ({r.model}) | Android {r.android_version}",
@@ -1017,12 +1061,12 @@ def format_report_text(r: BatteryReport) -> str:
         f"  GaugeInfo FCC:   {r.gauge_fcc_mah or '--'} mAh"
         + (f" (折算 {r.gauge_health_pct}%)" if r.gauge_health_pct else ""),
         f"  系统设置健康度基线: {f'{r.ui_baseline_soh}%' if r.ui_baseline_soh is not None else '--'}",
-        f"  驱动 SOH (batt_soh): {f'{r.gauge_batt_soh}%' if r.gauge_batt_soh is not None else '--'}",
+        f"  驱动 SOH (batt_soh): {f'{r.gauge_batt_soh}%' if r.gauge_batt_soh is not None else '--'}{soh_source}",
         f"  charge_time fcc_ratio: {f'{r.charge_time_fcc_ratio}%' if r.charge_time_fcc_ratio is not None else '--'}",
-        f"  充电循环次数 (batt_cc): {r.cycle_count if r.cycle_count is not None else '--'} 次",
+        f"  充电循环次数 (batt_cc): {r.cycle_count if r.cycle_count is not None else '--'} 次{cycle_source}",
         *(
             [
-                f"  记录来源: charge_monitor 拔电统计 {r.kevent_time}"
+                f"  {gauge_record}: charge_monitor 拔电统计 {r.kevent_time}"
                 + (f"（{r.kevent_reason}）" if r.kevent_reason else "")
             ]
             if r.kevent_time or r.kevent_reason
@@ -1031,7 +1075,7 @@ def format_report_text(r: BatteryReport) -> str:
         "",
         "[实时电芯与充电状态]",
         f"  UI 显示电量: {r.ui_level if r.ui_level is not None else '--'}% | "
-        f"底层真实 SOC: {r.gauge_real_soc if r.gauge_real_soc is not None else '--'}%"
+        f"底层真实 SOC: {r.gauge_real_soc if r.gauge_real_soc is not None else '--'}%{soc_source}"
         + (f"（日志 {r.real_soc_log_time}）" if r.real_soc_log_time else "")
         + f" | 隐藏预留: {r.reserve_soc if r.reserve_soc is not None else '--'}%",
         f"  剩余容量: {r.gauge_rm_mah or r.charger_rm_mah or r.charge_counter_mah or '--'} mAh "

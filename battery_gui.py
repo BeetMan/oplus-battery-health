@@ -112,6 +112,9 @@ class WirelessDialog(tk.Toplevel):
         super().__init__(parent)
         self.parent_app = parent
         self.adb_path = adb_path
+        self._mdns_scan_id = 0
+        self._mdns_pair_address = ""
+        self._mdns_connect_address = ""
         self.title("无线 ADB 配对与连接")
         window_scale = parent._window_scale
         self.geometry(f"{round(480 * window_scale)}x{round(360 * window_scale)}")
@@ -179,53 +182,92 @@ class WirelessDialog(tk.Toplevel):
         )
 
     def _scan_mdns(self, refresh: bool = False) -> None:
-        """Discover wireless debugging services.
-
-        The scan started when the dialog opens finishes after the user may already be
-        typing, so it only fills empty fields. An explicit "重新扫描" (refresh=True)
-        replaces both addresses with what is being broadcast right now.
-        """
         self.mdns_label.config(text="正在扫描 mDNS 服务...")
+        self._mdns_scan_id += 1
+        scan_id = self._mdns_scan_id
 
         def worker() -> None:
             services = discover_mdns(self.adb_path)
 
             def apply() -> None:
-                if not services:
-                    self.mdns_label.config(text="未发现无线调试广播，请确认手机与电脑在同一局域网且开启无线调试。")
+                if scan_id != self._mdns_scan_id or not self.winfo_exists():
                     return
-                lines = []
-                for svc in services:
-                    lines.append(f"• {svc.service_type}: {svc.address}")
-                    if "pairing" in svc.service_type and (refresh or not self.pair_addr_var.get()):
-                        self.pair_addr_var.set(svc.address)
-                    if "connect" in svc.service_type and (refresh or not self.conn_addr_var.get()):
-                        self.conn_addr_var.set(svc.address)
-                self.mdns_label.config(text="\n".join(lines))
+                pair_addresses = [svc.address for svc in services if "pairing" in svc.service_type]
+                self._mdns_pair_address = self._fill_mdns_address(
+                    self.pair_addr_var, pair_addresses, self._mdns_pair_address, refresh
+                )
+                connect_addresses = [svc.address for svc in services if "connect" in svc.service_type]
+                pair_host = self.pair_addr_var.get().strip().rpartition(":")[0]
+                if pair_host:
+                    connect_addresses = [addr for addr in connect_addresses if addr.rpartition(":")[0] == pair_host]
+                self._mdns_connect_address = self._fill_mdns_address(
+                    self.conn_addr_var, connect_addresses, self._mdns_connect_address, refresh
+                )
+                lines = [f"• {svc.service_type}: {svc.address}" for svc in services]
+                self.mdns_label.config(
+                    text="\n".join(lines) or "未发现无线调试广播，请确认手机与电脑在同一局域网且开启无线调试。"
+                )
 
             self.parent_app._safe_after(apply)
 
         threading.Thread(target=worker, daemon=True).start()
 
+    @staticmethod
+    def _fill_mdns_address(var: tk.StringVar, addresses: list[str], previous: str, refresh: bool) -> str:
+        current = var.get()
+        candidates = list(dict.fromkeys(addresses))
+        if len(candidates) == 1 and (refresh or not current.strip()):
+            address = candidates[0]
+            if address != current:
+                var.set(address)
+                return address
+        if refresh and previous and current == previous and current not in candidates:
+            var.set("")
+            return ""
+        return previous if current == previous else ""
+
+    def _close_after(self, delay: int) -> None:
+        def close() -> None:
+            if self.winfo_exists():
+                self.destroy()
+
+        self.parent_app.after(delay, close)
+
     def _do_pair(self) -> None:
         addr = self.pair_addr_var.get().strip()
         code = self.pair_code_var.get().strip()
+        conn_addr = self.conn_addr_var.get().strip()
+        mismatched_auto_connect = (
+            conn_addr == self._mdns_connect_address and addr.rpartition(":")[0] != conn_addr.rpartition(":")[0]
+        )
         if not addr or not code:
             self.status_var.set("请填写配对 IP:端口 和 6 位配对码。")
             return
         self.status_var.set(f"正在配对 {addr} ...")
 
         def worker() -> None:
-            ok, msg = pair_wireless(self.adb_path, addr, code)
-            conn_addr = self.conn_addr_var.get().strip()
-            if ok and conn_addr:
-                connect_wireless(self.adb_path, conn_addr)
+            paired, msg = pair_wireless(self.adb_path, addr, code)
+            msg = msg or ("配对成功" if paired else "配对失败")
+            complete = paired
+            if paired and conn_addr:
+                if mismatched_auto_connect:
+                    complete = False
+                    msg += "\n请填写同一台手机的连接地址。"
+                else:
+                    complete, connect_msg = connect_wireless(self.adb_path, conn_addr)
+                    if not complete:
+                        msg += "\n连接失败"
+                    if connect_msg:
+                        msg += f"\n{connect_msg}"
 
             def done() -> None:
-                self.status_var.set(msg or ("配对成功" if ok else "配对失败"))
-                if ok:
+                if not self.winfo_exists():
+                    return
+                self.status_var.set(msg)
+                if paired:
                     self.parent_app.refresh_devices(select_newest=True)
-                    self.after(900, self.destroy)
+                if complete:
+                    self._close_after(900)
 
             self.parent_app._safe_after(done)
 
@@ -242,10 +284,12 @@ class WirelessDialog(tk.Toplevel):
             ok, msg = connect_wireless(self.adb_path, addr)
 
             def done() -> None:
+                if not self.winfo_exists():
+                    return
                 self.status_var.set(msg)
                 if ok:
                     self.parent_app.refresh_devices(select_newest=True)
-                    self.after(700, self.destroy)
+                    self._close_after(700)
 
             self.parent_app._safe_after(done)
 
@@ -534,6 +578,8 @@ class BatteryMonitorApp(tk.Tk):
             return
         self._capture_busy = True
         self._capture_countdown(seconds)
+        initial_report = self.current_report
+        device_key = initial_report.device_key if initial_report and initial_report.serial == dev.serial else ""
 
         def worker() -> None:
             error = ""
@@ -554,7 +600,7 @@ class BatteryMonitorApp(tk.Tk):
                     self.status_label.config(text=f"抓包失败: {error}")
                     return
                 tags = summarize_tags(lines)
-                probe = BatteryReport()
+                probe = BatteryReport(serial=dev.serial, device_key=device_key)
                 _parse_logcat_lines(
                     "\n".join(lines), probe, kinds=("gauge", "charge_time", "kevent", "real_soc")
                 )
@@ -569,18 +615,51 @@ class BatteryMonitorApp(tk.Tk):
                         f"循环 {probe.cycle_count} 次, FCC {probe.gauge_fcc_mah} mAh, SOH {probe.gauge_batt_soh}%"
                         + (f"，记录时间 {probe.kevent_time}" if probe.kevent_time else "")
                     )
-                    # Surface the values immediately instead of waiting for the next refresh.
                     current = self.current_report
-                    if current is not None and current.cycle_count is None:
-                        _merge_streamed_gauge(probe, current)
-                        self._merge_gauge_cache(current)
-                        self._render_report(current)
+                    if current is not None and current.serial == dev.serial:
+                        if self._merge_capture(probe, current):
+                            self._merge_gauge_cache(current)
+                            self._render_report(current)
+                    elif device_key:
+                        self._merge_gauge_cache(probe)
                 self._set_log_text("\n\n".join(parts) + "\n\n" + "\n".join(shown))
                 self.status_label.config(text=f"抓包完成：{len(lines)} 行匹配，已保存到 {out_path.name}")
 
             self._safe_after(done)
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _merge_capture(self, captured: BatteryReport, report: BatteryReport) -> bool:
+        today = datetime.now().strftime("%m-%d")
+        captured_time = captured.gauge_log_time
+        captured_order = (bool(captured_time) and captured_time[:5] <= today, captured_time)
+        updated = set()
+        for name in ("gauge_fcc_mah", "gauge_batt_soh", "cycle_count"):
+            value = getattr(captured, name)
+            if value is None:
+                continue
+            current_time = report.cycle_log_time if name == "cycle_count" else report.gauge_log_time
+            current_order = (bool(current_time) and current_time[:5] <= today, current_time)
+            if name in report.cached_gauge_fields:
+                report.cached_gauge_fields.remove(name)
+            elif getattr(report, name) is not None and captured_order <= current_order:
+                continue
+            setattr(report, name, value)
+            updated.add(name)
+        if not updated:
+            return False
+        if "gauge_fcc_mah" in updated:
+            report.gauge_log_time = captured.gauge_log_time
+            report.kevent_time = captured.kevent_time
+            report.kevent_reason = captured.kevent_reason
+        if "cycle_count" in updated:
+            report.cycle_log_time = captured.cycle_log_time
+        for label in ("GaugeInfo", "charge_monitor"):
+            snippet = captured.raw_snippets.get(label)
+            if snippet:
+                report.raw_snippets[f"{label} (抓包)"] = snippet
+        _merge_streamed_gauge(captured, report)
+        return True
 
     def _capture_countdown(self, remaining: int) -> None:
         if remaining <= 0 or not self._capture_busy:
@@ -729,38 +808,58 @@ class BatteryMonitorApp(tk.Tk):
 
     def _merge_gauge_cache(self, report: BatteryReport) -> None:
         cache = self.gauge_cache.setdefault(report.device_key or report.serial, {})
-        snippet_labels = ("GaugeInfo", "charge_monitor")
-        if report.gauge_fcc_mah is not None:
-            cache["gauge_fcc_mah"] = report.gauge_fcc_mah
-            cache["gauge_real_soc"] = report.gauge_real_soc
+        for name in ("gauge_fcc_mah", "gauge_batt_soh", "cycle_count"):
+            if name in report.cached_gauge_fields:
+                continue
+            value = getattr(report, name)
+            if value is not None:
+                cache[name] = value
+            elif cache.get(name) is not None:
+                setattr(report, name, cache[name])
+                report.cached_gauge_fields.append(name)
+
+        if "gauge_fcc_mah" in report.cached_gauge_fields:
+            if not report.gauge_log_time:
+                report.gauge_log_time = str(cache.get("gauge_log_time") or "")
+            if not report.kevent_time and cache.get("kevent_time"):
+                report.kevent_time = f"{cache['kevent_time']} (历史缓存)"
+                report.kevent_reason = str(cache.get("kevent_reason") or "")
+        elif report.gauge_fcc_mah is not None:
+            if "gauge_real_soc" not in report.cached_gauge_fields:
+                cache["gauge_real_soc"] = report.gauge_real_soc
             cache["gauge_log_time"] = report.gauge_log_time
             cache["kevent_time"] = report.kevent_time
             cache["kevent_reason"] = report.kevent_reason
-            # A record without batt_cc / batt_soh must not wipe values captured earlier;
-            # it is filled back into the report instead so they stay visible.
-            for name in ("gauge_batt_soh", "cycle_count"):
-                value = getattr(report, name)
-                if value is None:
-                    if name in cache:
-                        setattr(report, name, cache[name])  # type: ignore[assignment]
-                else:
-                    cache[name] = value
-            for label in snippet_labels:
-                if label in report.raw_snippets:
-                    cache[f"{label}_raw"] = report.raw_snippets[label]
-        elif cache:
-            # Fill missing gauge fields from an earlier capture of this device
-            report.gauge_fcc_mah = cache.get("gauge_fcc_mah")  # type: ignore[assignment]
-            report.gauge_batt_soh = cache.get("gauge_batt_soh")  # type: ignore[assignment]
-            report.cycle_count = cache.get("cycle_count")  # type: ignore[assignment]
-            if report.gauge_real_soc is None:
-                report.gauge_real_soc = cache.get("gauge_real_soc")  # type: ignore[assignment]
-            report.gauge_log_time = f"{cache.get('gauge_log_time', '')} (历史缓存)".strip()
-            report.kevent_time = f"{cache.get('kevent_time', '')} (历史缓存)".strip()
-            report.kevent_reason = str(cache.get("kevent_reason") or "")
-            for label in snippet_labels:
-                if f"{label}_raw" in cache and label not in report.raw_snippets:
-                    report.raw_snippets[f"{label} (历史缓存)"] = str(cache[f"{label}_raw"])
+        if (
+            "gauge_fcc_mah" in report.cached_gauge_fields
+            and report.gauge_real_soc is None
+            and cache.get("gauge_real_soc") is not None
+        ):
+            report.gauge_real_soc = cache["gauge_real_soc"]  # type: ignore[assignment]
+            report.cached_gauge_fields.append("gauge_real_soc")
+
+        if "cycle_count" in report.cached_gauge_fields:
+            report.cycle_log_time = str(cache.get("cycle_log_time") or "")
+        elif report.cycle_count is not None:
+            cache["cycle_log_time"] = report.cycle_log_time
+
+        for label in ("GaugeInfo", "charge_monitor"):
+            key = f"{label}_raw"
+            previous = str(cache.get(key) or "")
+            snippet = (
+                report.raw_snippets.get(f"{label} (抓包)")
+                or report.raw_snippets.get(f"{label} (常驻监听)")
+                or report.raw_snippets.get(label)
+            )
+            if previous and previous != snippet and (
+                "cycle_count" in report.cached_gauge_fields or "gauge_batt_soh" in report.cached_gauge_fields
+            ):
+                report.raw_snippets[f"{label} (历史缓存)"] = previous
+            if snippet and (
+                not previous or any(token in snippet for token in ("batt_cc@@", "batt_soh@@", "batt_cc=", "batt_soh="))
+            ):
+                cache[key] = snippet
+        if report.cycle_count is not None and report.gauge_batt_soh is not None:
             report.warnings = [w for w in report.warnings if not w.startswith("未读到循环次数")]
         save_gauge_cache(self.gauge_cache)
 
@@ -790,21 +889,29 @@ class BatteryMonitorApp(tk.Tk):
         if r.ui_baseline_soh is not None:
             parts.append(f"设置基线 {r.ui_baseline_soh}%")
         if r.gauge_batt_soh is not None:
-            parts.append(f"驱动 SOH {r.gauge_batt_soh}%")
+            soh_source = "（历史缓存）" if "gauge_batt_soh" in r.cached_gauge_fields else ""
+            parts.append(f"驱动 SOH {r.gauge_batt_soh}%{soh_source}")
         self.card_health["sub"].config(text=" | ".join(parts) if parts else "按 FCC/标称折算")
 
         # Card 3: Cycle count
         self.card_cycle["val"].config(text=f"{r.cycle_count} 次" if r.cycle_count is not None else "--")
-        self.card_cycle["sub"].config(
-            text=f"上报时间 {r.gauge_log_time}" if r.gauge_log_time else "监听开启后拔插充电器可读取"
-        )
+        if "cycle_count" in r.cached_gauge_fields:
+            cycle_source = f"历史缓存 {r.cycle_log_time}".rstrip()
+        elif r.cycle_log_time:
+            cycle_source = f"上报时间 {r.cycle_log_time}"
+        elif r.cycle_count is not None:
+            cycle_source = "从设备节点读取"
+        else:
+            cycle_source = "监听开启后拔插充电器可读取"
+        self.card_cycle["sub"].config(text=cycle_source)
 
         # Card 4: Live level & Rm
         rm = r.gauge_rm_mah or r.charger_rm_mah or r.charge_counter_mah
         self.card_soc["val"].config(text=f"{r.ui_level}%" if r.ui_level is not None else "--")
         soc_parts = []
         if r.gauge_real_soc is not None:
-            soc_parts.append(f"底层 {r.gauge_real_soc}%")
+            soc_source = "（历史缓存）" if "gauge_real_soc" in r.cached_gauge_fields else ""
+            soc_parts.append(f"底层 {r.gauge_real_soc}%{soc_source}")
         if rm is not None:
             soc_parts.append(f"剩余 {rm} mAh")
         self.card_soc["sub"].config(text=" · ".join(soc_parts) if soc_parts else "--")
