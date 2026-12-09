@@ -427,6 +427,8 @@ class LogcatWatcher:
         self._proc: subprocess.Popen | None = None
         self._thread: threading.Thread | None = None
         self._log_path: Path | None = None
+        # Set by stop() so the reader thread does not report its own teardown as a device error.
+        self._stop_requested = False
 
     @property
     def log_path(self) -> Path | None:
@@ -451,23 +453,30 @@ class LogcatWatcher:
     def start(self) -> bool:
         if self.is_alive():
             return True
+        self._stop_requested = False
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
         return True
 
     def stop(self) -> None:
+        """Terminate adb and wait for the reader thread, so start() can restart immediately."""
+        self._stop_requested = True
         proc = self._proc
-        if proc is None:
-            return
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except (OSError, subprocess.TimeoutExpired):
+        if proc is not None:
             try:
-                proc.kill()
-            except OSError:
-                pass
-        self._proc = None
+                proc.terminate()
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            self._proc = None
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            # Only the exit path of a stopping reader is awaited; adb has already been
+            # terminated above, so stdout reaches EOF right away.
+            thread.join(timeout=2)
 
     def _run(self) -> None:
         cmd = [self.adb_path, "-s", self.serial, "logcat", "-b", "all", "-v", "threadtime", "-s", *self.tags]
@@ -505,7 +514,10 @@ class LogcatWatcher:
             except (OSError, ValueError):
                 pass
             log_fh.write(f"# --- watcher stopped {datetime.now():%Y-%m-%d %H:%M:%S} ---\n")
-        # adb exited on its own: device disconnected or adb server restarted.
+        # adb exited on its own: device disconnected or adb server restarted. A stop()
+        # requested by the user is a normal shutdown and must not be reported as one.
+        if self._stop_requested:
+            return
         if proc.returncode not in (None, 0):
             self.error = f"adb logcat 已退出 (exit {proc.returncode})，设备可能已断开"
         elif not self.error:
@@ -751,7 +763,10 @@ def _parse_logcat_lines(
         kv = _parse_kv_tokens(latest_charge_time)
         report.charge_time_fcc_mah = _to_int(kv.get("fcc"))
         report.charge_time_fcc_ratio = _to_int(kv.get("fcc_ratio"))
-        report.reserve_soc = _to_int(kv.get("reserve_soc"))
+        # uiLevel - realLevel from ostats_pullerd is the direct measurement; the
+        # charge_time figure only fills in when that line was not seen.
+        if report.reserve_soc is None:
+            report.reserve_soc = _to_int(kv.get("reserve_soc"))
 
 
 _PSY_NODES = {

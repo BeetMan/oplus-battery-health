@@ -233,6 +233,54 @@ class LogcatCaptureTests(unittest.TestCase):
                 watcher.wait(timeout=5)
             self.assertTrue(fake.terminated)
             self.assertFalse(watcher.is_alive())
+            # A stop requested by the user is not a device error.
+            self.assertEqual(watcher.error, "")
+
+    def test_watcher_restarts_right_after_stop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            first = _FakeProc([self.CHARGER + "\n"])
+            second = _FakeProc([self.GAUGE + "\n"])
+            with mock.patch.object(core.subprocess, "Popen", return_value=first):
+                watcher = core.LogcatWatcher("adb", "s1", log_dir=Path(tmp))
+                watcher.start()
+                deadline = time.monotonic() + 2
+                while watcher.count() == 0 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                watcher.stop()
+                self.assertFalse(watcher.is_alive())
+            with mock.patch.object(core.subprocess, "Popen", return_value=second):
+                watcher.start()
+                deadline = time.monotonic() + 2
+                while watcher.count() < 2 and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(watcher.is_alive())
+                self.assertEqual(watcher.error, "")
+                watcher.stop()
+            self.assertIn("batt_cc=212", watcher.lines_text())
+
+    def test_watcher_unexpected_exit_is_still_reported(self) -> None:
+        fake = _FakeProc([self.CHARGER + "\n"], hold_open=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(core.subprocess, "Popen", return_value=fake):
+                watcher = core.LogcatWatcher("adb", "s1", log_dir=Path(tmp))
+                watcher.start()
+                watcher.wait(timeout=5)
+        self.assertFalse(watcher.is_alive())
+        self.assertTrue(watcher.error)
+
+    def test_reserve_soc_prefers_real_level_over_charge_time(self) -> None:
+        real_soc = (
+            "11-18 09:59:00.000  1234  1300 D ostats_pullerd: "
+            "handleBatteryLevel handler for realLevel = 49, uiLevel = 50"
+        )
+        charge_time = "11-18 09:59:05.000  1234  1301 D charge_time: fcc=4100 reserve_soc=3"
+        both = core.BatteryReport()
+        core._parse_logcat_lines(real_soc + "\n" + charge_time, both)
+        self.assertEqual(both.reserve_soc, 1)
+
+        only_charge_time = core.BatteryReport()
+        core._parse_logcat_lines(charge_time, only_charge_time)
+        self.assertEqual(only_charge_time.reserve_soc, 3)
 
     def test_capture_logcat_keeps_battery_lines_from_all_buffers(self) -> None:
         lines = [

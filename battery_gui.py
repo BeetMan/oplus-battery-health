@@ -136,7 +136,7 @@ class WirelessDialog(tk.Toplevel):
         scan_row = ttk.Frame(container)
         scan_row.pack(fill=tk.X, pady=4)
         ttk.Label(scan_row, text="局域网自动发现：").pack(side=tk.LEFT)
-        ttk.Button(scan_row, text="重新扫描 mDNS", command=self._scan_mdns).pack(side=tk.RIGHT)
+        ttk.Button(scan_row, text="重新扫描 mDNS", command=lambda: self._scan_mdns(refresh=True)).pack(side=tk.RIGHT)
 
         self.mdns_label = ttk.Label(
             container, text="正在扫描...", foreground="#555555",
@@ -178,7 +178,13 @@ class WirelessDialog(tk.Toplevel):
             anchor="w", **pad
         )
 
-    def _scan_mdns(self) -> None:
+    def _scan_mdns(self, refresh: bool = False) -> None:
+        """Discover wireless debugging services.
+
+        The scan started when the dialog opens finishes after the user may already be
+        typing, so it only fills empty fields. An explicit "重新扫描" (refresh=True)
+        replaces both addresses with what is being broadcast right now.
+        """
         self.mdns_label.config(text="正在扫描 mDNS 服务...")
 
         def worker() -> None:
@@ -191,11 +197,9 @@ class WirelessDialog(tk.Toplevel):
                 lines = []
                 for svc in services:
                     lines.append(f"• {svc.service_type}: {svc.address}")
-                    if "pairing" in svc.service_type and not self.pair_addr_var.get():
+                    if "pairing" in svc.service_type and (refresh or not self.pair_addr_var.get()):
                         self.pair_addr_var.set(svc.address)
-                    elif "pairing" in svc.service_type:
-                        self.pair_addr_var.set(svc.address)
-                    if "connect" in svc.service_type:
+                    if "connect" in svc.service_type and (refresh or not self.conn_addr_var.get()):
                         self.conn_addr_var.set(svc.address)
                 self.mdns_label.config(text="\n".join(lines))
 
@@ -728,12 +732,19 @@ class BatteryMonitorApp(tk.Tk):
         snippet_labels = ("GaugeInfo", "charge_monitor")
         if report.gauge_fcc_mah is not None:
             cache["gauge_fcc_mah"] = report.gauge_fcc_mah
-            cache["gauge_batt_soh"] = report.gauge_batt_soh
-            cache["cycle_count"] = report.cycle_count
             cache["gauge_real_soc"] = report.gauge_real_soc
             cache["gauge_log_time"] = report.gauge_log_time
             cache["kevent_time"] = report.kevent_time
             cache["kevent_reason"] = report.kevent_reason
+            # A record without batt_cc / batt_soh must not wipe values captured earlier;
+            # it is filled back into the report instead so they stay visible.
+            for name in ("gauge_batt_soh", "cycle_count"):
+                value = getattr(report, name)
+                if value is None:
+                    if name in cache:
+                        setattr(report, name, cache[name])  # type: ignore[assignment]
+                else:
+                    cache[name] = value
             for label in snippet_labels:
                 if label in report.raw_snippets:
                     cache[f"{label}_raw"] = report.raw_snippets[label]
